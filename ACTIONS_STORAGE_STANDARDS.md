@@ -1,40 +1,31 @@
 # Collimet Actions storage and build availability standards
 
-Permanent owner policy, adopted December 5, 2026. Applies to all workflows and future repositories.
+This permanent owner policy applies to all Collimet repositories and workflows.
 
-| Artifact category | retention-days |
+| Artifact category | Retention |
 | --- | --- |
-| Owner-testing APKs, Windows/iOS/web tests, reports, diagnostics, feasibility experiments | 3 |
-| Production APKs/AABs and iOS packages | 14 |
-| GitHub Release assets | Separately managed; no automatic expiry |
+| Routine automated development builds | 1 day |
+| Automated test reports | 1 day |
+| Temporary debugging artifacts | 1 day |
+| Owner-testing packages | 3 days |
+| Production release candidates | 14 days |
+| Packages awaiting owner download | Until download is confirmed or a persistent backup is verified |
+| Approved production releases | Independent persistent storage |
 
-Every upload-artifact step must explicitly set retention-days. New repositories and workflows must adopt these rules from inception. Review upload-artifact variants and reusable workflows as well as direct uploads.
+Set the repository default to seven days wherever supported. GitHub may apply this setting to check records, workflow runs, and commit statuses as well as logs and artifacts. Set `retention-days` explicitly on every Actions artifact upload. If the repository cap is below 14 days, use the supported retention for the Actions artifact and verify a persistent copy before it expires. Protect existing deliverables separately because repository retention changes apply only to new data.
 
-## Preservation takes precedence
+## Build and delivery
 
-Never shorten the only copy of a protected build to routine expiration. Preserve the latest successful owner-test for each active project/platform, any different latest owner-confirmed known-good build, production awaiting download/signing/submission, pending store packages, explicit persistent downloads, and inputs to active/pending runs. Unknown purpose means preserve and flag for owner review.
-
-Before applying short retention to deliverables, publish and verify an approved persistent copy (normally a private repository prerelease asset or owner-approved persistent file). Publish the persistent copy before uploading the temporary backup. Do not delete Release assets automatically, including owner-testing prereleases. Preserve source/history, branches/tags, secrets, certificates, keystores, provisioning profiles and production deployment inputs. Keep prior known-good downloads until the owner confirms replacement acceptance.
-
-Deliveries must state filename, source commit, download link and exact expiry date/time with timezone, or explicitly identify a verified persistent download. Honor extended/persistent availability requests; a longer temporary retention is not permanent storage. Existing artifacts keep their existing expiry; workflow edits do not retroactively extend them. Do not claim existing pending packages are protected indefinitely without verifying a persistent copy.
+- Build only the platform the owner requested. Use Windows for routine Godot owner testing and build Android APKs for mobile testing or on explicit request. Generate production AABs only with explicit authorization.
+- Avoid rebuilding the same revision for the same purpose. Cancel superseded development work only when no deployment, signing, owner delivery, or other run depends on it. Leave release workflows and in-use builds alone during maintenance.
+- Run the minimum checks needed for stability and preserve required validation. Upload a downloadable package or diagnostic only when needed. Upload specific files and omit dependencies, engine caches, and intermediates.
+- Publish protected packages to approved persistent storage, such as a private GitHub Release asset, and verify the expected filename and source revision. When a workflow already publishes a persistent package, publish it before any temporary backup. If Actions is the initial transport, download the package and verify a copy in approved persistent storage before the temporary download expires. Assign that step as part of the delivery. Carry forward the latest successful owner test for each active project and platform, the latest known-good owner-confirmed build if different, and packages awaiting signing, store submission, or download. Keep prior known-good packages until replacement acceptance.
+- Give the owner the filename, source commit, and download link. State the exact local expiry for temporary downloads and identify verified persistent downloads. Keep approved production packages in persistent storage independently of Actions artifacts.
 
 ## Cleanup and caching
 
-Prefer native artifact expiration. Do not add scheduled cleanup when native expiration plus persistent releases is sufficient. Superseded temporary outputs must not accumulate. Manual cleanup must verify artifact identity, run status, replacement/backup accessibility and preservation exceptions; record repository, artifact ID/name, size, date and reason. Delete artifacts, never entire workflow run histories, to reclaim temporary storage.
-
-Keep useful dependency/compilation caches. Key by OS/toolchain/lockfile rather than run ID, timestamp or arbitrary build number. Avoid generated deliverables in caches. Delete stale caches only after checking branch/environment purpose and regeneration cost. NEVER delete signing-key caches: godot-feasibility uses springboard-owner-test-signing-v1 as a persistent test-keystore source. Do not rotate its signer or migrate it without a verified protected backup.
-
-## Repository settings and billing
-
-Use a repository default of 3 days only where production overrides of at least 14 days are permitted and protected downloads are already backed up. Where the setting also limits overrides or removes workflow history, retain a compatible setting and enforce 3/14 in explicit upload steps instead. Never apply a blanket 3-day setting that endangers production packages.
-
-Do not increase budgets, change payments, disable spending protection, upgrade plans or buy storage. Distinguish current stored bytes from accrued monthly billable storage; deletion reduces future accumulation but does not reverse accrued usage.
-
-## Adoption exceptions requiring preservation work
-
-- LexVortex PR owner-test APKs currently have 7-day retention and no verified persistent release copy. Keep that exception until a trusted publication path is established; do not grant untrusted PR code a write token to achieve it.
-- Godot native Windows/AAB and iOS reference exports currently have 14-day retention without persistent release publication. Keep this temporary exception until a persistent copy is established. The AAB-containing bundle remains 14 days as a production-package precaution.
-- Production awaiting owner action must receive persistent preservation before its 14-day deadline.
-- Repository-level defaults and billing settings require separate settings access; documentation alone does not change them.
-
-These exceptions protect existing availability; they are not permission to omit retention on new workflows. Storage savings must never compromise reliability, owner testing or production deployment.
+- Before deleting an artifact, verify its purpose, run status, and recoverability. Keep production and pending store packages, latest owner tests, undownloaded handoffs, active deployment inputs, and any ambiguous or unique files. Preserve source history, branches, tags, Releases, credentials, and backups.
+- Prefer native expiration. Delete obsolete artifacts individually and retain their workflow records and logs. Record repository, artifact ID, name, size, creation date, and reason for each cleanup. Keep active and queued work clear of maintenance.
+- Keep useful dependency caches with OS, toolchain, and lockfile-based keys. Avoid run-specific duplicate caches and generated packages in caches. Remove caches only after verifying their branch, last use, and regeneration cost.
+- Preserve signing caches. In particular, `springboard-owner-test-signing-v1` supplies the Godot feasibility test keystore. Verify a protected backup before any signer migration or rotation.
+- Leave budgets, payments, plans, and spending protections as configured. Report reclaimed bytes separately from projected billing effects. Accrued usage may remain after deletion.
