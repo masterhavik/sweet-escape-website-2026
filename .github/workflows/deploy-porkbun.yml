@@ -1,0 +1,75 @@
+name: Deploy Sweet Escape to Porkbun
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Validate only or deploy the current main branch
+        type: choice
+        options: [validate, deploy]
+        default: validate
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  build:
+    name: Validate build and publish approved main revision
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: ${{ github.ref == 'refs/heads/main' && 'sweet-escape-porkbun' || github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: python3 deployment/porkbun.py validate
+      - name: Confirm reviewed merge and current main branch
+        if: >-
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'workflow_dispatch' && inputs.mode == 'deploy'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            merged_pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq \
+              ".[] | select(.merged_at != null and .base.ref == \"main\" and .merge_commit_sha == \"$GITHUB_SHA\") | .number")
+            if [[ -z "$merged_pr" ]]; then
+              echo "::error::Production publication requires a merged main pull request."
+              exit 1
+            fi
+          fi
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$latest" != "$GITHUB_SHA" ]]; then
+            echo "::error::A newer main revision exists. Deploy that revision instead."
+            exit 1
+          fi
+          if [[ ! -s deployment/backup-verified.json ]]; then
+            echo "::error::The independently retained pre-deployment backup has not been verified."
+            exit 1
+          fi
+      - name: Publish reviewed build and verify live HTTPS
+        if: >-
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'workflow_dispatch' && inputs.mode == 'deploy'))
+        env:
+          PORKBUN_FTP_SERVER: ${{ secrets.PORKBUN_FTP_SERVER }}
+          PORKBUN_FTP_USERNAME: ${{ secrets.PORKBUN_FTP_USERNAME }}
+          PORKBUN_FTP_PASSWORD: ${{ secrets.PORKBUN_FTP_PASSWORD }}
+        run: python3 deployment/porkbun.py publish --work "$RUNNER_TEMP/sweet-escape-publication"
