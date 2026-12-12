@@ -1,0 +1,76 @@
+name: Sweet Escape FTPS preflight
+on:
+  push:
+    branches: [sweet-escape-ftps-preflight]
+    paths: [.github/workflows/ftps-preflight.yml]
+permissions:
+  contents: read
+concurrency:
+  group: sweet-escape-porkbun
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify authenticated FTPS read and match the live website
+        env:
+          PORKBUN_FTP_SERVER: ${{ secrets.PORKBUN_FTP_SERVER }}
+          PORKBUN_FTP_USERNAME: ${{ secrets.PORKBUN_FTP_USERNAME }}
+          PORKBUN_FTP_PASSWORD: ${{ secrets.PORKBUN_FTP_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import ftplib, hashlib, io, json, os, re, ssl, urllib.request, uuid
+
+          origin = "https://sweetescapeproperty.com"
+          step = "checking Actions secret configuration"
+          try:
+              host, user, password = (os.environ[key] for key in (
+                  "PORKBUN_FTP_SERVER", "PORKBUN_FTP_USERNAME", "PORKBUN_FTP_PASSWORD"))
+              if host != "pixie-ss1-ftp.porkbun.com" or not user or not password:
+                  raise ValueError()
+              with ftplib.FTP_TLS(context=ssl.create_default_context(), timeout=30) as ftp:
+                  step = "connecting to Porkbun on port 21"
+                  ftp.connect(host, 21)
+                  step = "negotiating verified explicit TLS"
+                  ftp.auth()
+                  step = "authenticating"
+                  ftp.login(user, password)
+                  step = "protecting the passive data channel"
+                  ftp.prot_p()
+                  print("Certificate-verified explicit FTPS authentication succeeded.", flush=True)
+                  step = "reading the login directory"
+                  root = ftp.pwd()
+                  print("Login directory:", json.dumps(root), flush=True)
+                  step = "reading the production index over HTTPS"
+                  request = urllib.request.Request(
+                      origin + "/index.html?preflight=" + uuid.uuid4().hex,
+                      headers={"Cache-Control": "no-cache"})
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      if response.geturl().split("?")[0] != origin + "/index.html":
+                          raise ValueError()
+                      live = response.read(2_000_000)
+                  step = "matching the remote index to production"
+                  remote = io.BytesIO()
+                  ftp.retrbinary("RETR index.html", remote.write)
+                  if live != remote.getvalue() or b"Sweet Escape Property Management" not in live:
+                      raise ValueError()
+                  print("Verified web root:", json.dumps(root), flush=True)
+                  print("Homepage SHA-256:", hashlib.sha256(live).hexdigest(), flush=True)
+                  step = "checking available inventory commands"
+                  try:
+                      names = [name for name, _ in ftp.mlsd()]
+                      print("MLSD supported. Entries:", len(names), flush=True)
+                  except ftplib.error_perm as error:
+                      if str(error)[:3] not in {"500", "502", "504"}:
+                          raise
+                      lines = []
+                      ftp.retrlines("LIST -a", lines.append)
+                      print("LIST -a supported. Lines:", len(lines), flush=True)
+                  step = "closing FTPS"
+              print("Read-only preflight passed.", flush=True)
+          except Exception as error:
+              reply = re.match(r"^[1-5][0-9]{2}(?=[ -]|$)", str(error)) if isinstance(error, ftplib.Error) else None
+              code = " FTP " + reply[0] if reply else ""
+              raise SystemExit(f"Preflight stopped while {step} ({type(error).__name__}{code}).") from None
+          PY
