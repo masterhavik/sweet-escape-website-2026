@@ -1,0 +1,293 @@
+"""Build validation, read-only snapshots, and safeguarded Sweet Escape publication."""
+import argparse
+from contextlib import contextmanager
+import ftplib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import ssl
+import sys
+import tarfile
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+import uuid
+
+ORIGIN = "https://sweetescapeproperty.com"
+ROOT = "/"
+INDEX = PurePosixPath("index.html")
+KEEP = re.compile(r"^(?:assets/index-[\w-]+\.(?:js|css)|images/.+\.(?:avif|gif|jpe?g|png|svg|webp))$", re.I)
+LIST_LINE = re.compile(r"^([d-])[rwxStTs-]{9}\+?\s+\d+\s+\S+\s+\S+\s+(\d+)\s+"
+                       r"(\w+\s+\d+\s+[\d:]+)\s+(.+)$")
+SLUG = re.compile(r"\bslug: '([a-z0-9-]+)'")
+INDEX_ASSET = re.compile(r'(?:src|href)="(/assets/[^"]+)"')
+IMAGE = re.compile(r"""['"](/images/[^'"]+)['"]""")
+MAX_UPLOAD = 40_000_000
+
+
+def relative(value):
+    path = PurePosixPath(value)
+    if (not path.parts or path.is_absolute() or ".." in path.parts or
+            any(ord(char) < 32 or ord(char) == 127 for char in value) or
+            "\\" in value or path.as_posix() != value):
+        raise ValueError("Invalid relative deployment path")
+    return path
+
+
+@contextmanager
+def connect():
+    host, username, password = (os.environ.get(key) for key in (
+        "PORKBUN_FTP_SERVER", "PORKBUN_FTP_USERNAME", "PORKBUN_FTP_PASSWORD"))
+    if host != "pixie-ss1-ftp.porkbun.com" or not username or not password:
+        raise ValueError("Required Sweet Escape Actions secrets are missing or misconfigured")
+    ftp = ftplib.FTP_TLS(context=ssl.create_default_context(), timeout=45)
+    try:
+        ftp.connect(host, 21)
+        ftp.auth()
+        ftp.login(username, password)
+        ftp.prot_p()
+        ftp.cwd(ROOT)
+        if ftp.pwd() != ROOT:
+            raise ValueError("Unexpected FTPS working directory")
+        yield ftp
+    finally:
+        ftp.close()
+
+
+def public(path):
+    target = ORIGIN + path
+    request = Request(f"{target}?release_check={uuid.uuid4().hex}",
+                      headers={"Cache-Control": "no-cache"})
+    with urlopen(request, timeout=30) as response:
+        if response.geturl().split("?")[0] != target:
+            raise ValueError("Unexpected production redirect")
+        return response.read()
+
+
+def pull(ftp, path):
+    data = io.BytesIO()
+    ftp.retrbinary(f"RETR {path.as_posix()}", data.write)
+    return data.getvalue()
+
+
+def verify_root(ftp):
+    index = pull(ftp, INDEX)
+    if index != public("/index.html") or b"Sweet Escape Property Management" not in index:
+        raise ValueError("FTPS index and public Sweet Escape index do not match")
+    assets = INDEX_ASSET.findall(index.decode())
+    if not assets or pull(ftp, relative(assets[0][1:])) != public(assets[0]):
+        raise ValueError("FTPS and HTTPS production assets do not match")
+    return index
+
+
+def inventory(ftp, directory=PurePosixPath(".")):
+    ftp.cwd(ROOT)
+    if directory.parts:
+        ftp.cwd(directory.as_posix())
+    lines = []
+    ftp.retrlines("LIST -a", lines.append)
+    entries = {}
+    for line in lines:
+        if not line.strip() or re.fullmatch(r"total\s+[0-9]+", line.strip()):
+            continue
+        entry = LIST_LINE.fullmatch(line)
+        if not entry:
+            raise ValueError("Unsupported entry in Porkbun LIST -a; snapshot cannot be complete")
+        kind, size, stamp, name = entry.groups()
+        if name in {".", ".."}:
+            continue
+        if len(relative(name).parts) != 1:
+            raise ValueError("Unexpected path in Porkbun directory listing")
+        path = directory / name
+        if path in entries:
+            raise ValueError("Duplicate entry in Porkbun directory listing")
+        entries[path] = (kind, int(size), stamp)
+    for path, (kind, _, _) in list(entries.items()):
+        if kind == "d":
+            entries.update(inventory(ftp, path))
+    ftp.cwd(ROOT)
+    return entries
+
+
+def snapshot(ftp, directory):
+    index = verify_root(ftp)
+    before = inventory(ftp)
+    if INDEX not in before:
+        raise ValueError("LIST -a omitted the production index")
+    directory.mkdir(mode=0o700)
+    manifest = {}
+    for path, (kind, size, _) in sorted(before.items()):
+        target = directory / path
+        if kind == "d":
+            target.mkdir()
+        else:
+            data = pull(ftp, path)
+            if len(data) != size:
+                raise ValueError("Production file size changed while taking snapshot")
+            target.write_bytes(data)
+            manifest[path.as_posix()] = hashlib.sha256(data).hexdigest()
+    if (directory / INDEX).read_bytes() != index or inventory(ftp) != before:
+        raise ValueError("Production changed while taking snapshot")
+    print(f"Snapshot verified against FTPS inventory: {len(manifest)} files, "
+          f"{len(before) - len(manifest)} directories.", flush=True)
+    return manifest
+
+
+def archive_snapshot(work):
+    directory = work / "website"
+    with connect() as ftp:
+        manifest = snapshot(ftp, directory)
+    (work / "sha256.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    with tarfile.open(work / "website-backup.tar.gz", "w:gz") as bundle:
+        bundle.add(directory, arcname="website")
+        bundle.add(work / "sha256.json", arcname="sha256.json")
+
+
+def validate(dist):
+    index = (dist / INDEX).read_bytes()
+    if b'<div id="root"></div>' not in index or b"Sweet Escape Property Management" not in index:
+        raise ValueError("Incomplete Sweet Escape HTML entry point")
+    assets = [relative(path[1:]) for path in INDEX_ASSET.findall(index.decode())]
+    if sorted(path.suffix for path in assets) != [".css", ".js"]:
+        raise ValueError("Expected exactly one Vite JavaScript and one CSS entry point")
+    files = {}
+    for path in dist.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("Symlinks are forbidden in the production build")
+        if path.is_dir():
+            continue
+        name = relative(path.relative_to(dist).as_posix())
+        if name.name == ".gitkeep" or name.as_posix() == (
+            "images/properties/edith-rv/drive-download-20260709T122849Z-2-001.zip"
+        ):
+            continue
+        if name != INDEX and not KEEP.fullmatch(name.as_posix()):
+            raise ValueError(f"Unexpected production build file: {name}")
+        if not 0 < path.stat().st_size <= MAX_UPLOAD:
+            raise ValueError(f"Invalid production file size: {name}")
+        files[name] = path
+    for required in assets:
+        if required not in files:
+            raise ValueError(f"Missing compiled asset: {required}")
+    sources = Path("src/data/properties.ts").read_text()
+    slugs = SLUG.findall(sources)
+    if not slugs or len(slugs) != len(set(slugs)):
+        raise ValueError("Missing or duplicate property slugs")
+    bundle = files[next(path for path in assets if path.suffix == ".js")].read_text()
+    images = {relative(path[1:]) for path in IMAGE.findall(sources + "\n" + bundle)}
+    if not images or images - files.keys():
+        raise ValueError("Compiled site refers to missing property photographs")
+    print(f"Verified dist: {len(files)} publishable files and {len(slugs)} properties.", flush=True)
+    return files, slugs, assets, images
+
+
+def mkdirs(ftp, directory):
+    ftp.cwd(ROOT)
+    for part in directory.parts:
+        try:
+            ftp.cwd(part)
+        except ftplib.error_perm as error:
+            if not str(error).startswith("550"):
+                raise
+            ftp.mkd(part)
+            ftp.cwd(part)
+
+
+def put(ftp, path, data):
+    mkdirs(ftp, path.parent)
+    temporary = ".sweet-escape-upload-" + uuid.uuid4().hex
+    try:
+        ftp.storbinary(f"STOR {temporary}", io.BytesIO(data))
+        if pull(ftp, PurePosixPath(temporary)) != data:
+            raise ValueError("FTPS upload readback mismatch")
+        ftp.rename(temporary, path.name)
+    except Exception:
+        try:
+            ftp.delete(temporary)
+        except ftplib.all_errors:
+            pass
+        raise
+    finally:
+        ftp.cwd(ROOT)
+
+
+def verify_public(files, slugs, assets, images):
+    index = files[INDEX].read_bytes()
+    routes = ["/", "/index.html", "/rentals", "/book-now", "/services", "/about", "/contact"]
+    routes.extend(f"/rentals/{slug}" for slug in slugs)
+    for route in routes:
+        if public(route) != index:
+            raise ValueError(f"Public HTML or direct navigation mismatch: {route}")
+    for path in sorted(set(assets) | images):
+        if public("/" + quote(path.as_posix())) != files[path].read_bytes():
+            raise ValueError(f"Public asset mismatch: {path}")
+    print(f"Live HTTPS verified: {len(routes)} routes and {len(set(assets) | images)} assets.")
+
+
+def publish(dist, work):
+    files, slugs, assets, images = validate(dist)
+    with connect() as ftp:
+        snapshot(ftp, work / "before")
+    previous = work / "before"
+    changed = []
+    try:
+        with connect() as ftp:
+            if verify_root(ftp) != (previous / INDEX).read_bytes():
+                raise ValueError("Production changed between snapshot and upload")
+            for name in sorted(files, key=lambda path: (path == INDEX, path)):
+                data = files[name].read_bytes()
+                old = previous / name
+                if old.is_file() and old.read_bytes() == data:
+                    continue
+                changed.append(name)
+                put(ftp, name, data)
+        verify_public(files, slugs, assets, images)
+    except Exception:
+        if changed:
+            print("Release failed. Restoring previously served files.", flush=True)
+            try:
+                with connect() as ftp:
+                    for name in sorted(changed, key=lambda path: (path == INDEX, path)):
+                        old = previous / name
+                        if old.is_file():
+                            put(ftp, name, old.read_bytes())
+                if public("/") != (previous / INDEX).read_bytes():
+                    raise ValueError("Public index differs after rollback")
+                print("Previous homepage restored. New unreferenced files were retained.", flush=True)
+            except Exception:
+                raise ValueError("Automatic rollback could not be verified. Restore the saved backup.") from None
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("validate", "backup", "publish"))
+    parser.add_argument("--dist", type=Path, default=Path("dist"))
+    parser.add_argument("--work", type=Path)
+    args = parser.parse_args()
+    try:
+        if args.mode == "validate":
+            validate(args.dist)
+        else:
+            if args.work is None:
+                parser.error("--work is required for FTPS operations")
+            args.work.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if args.mode == "backup":
+                archive_snapshot(args.work)
+            else:
+                publish(args.dist, args.work)
+    except ValueError as error:
+        print(f"{args.mode} stopped: {error}", file=sys.stderr)
+        return 1
+    except Exception as error:
+        reply = re.match(r"^[1-5][0-9]{2}(?=[ -]|$)", str(error)) if isinstance(error, ftplib.Error) else None
+        code = f" FTP {reply[0]}" if reply else ""
+        print(f"{args.mode} stopped: {type(error).__name__}{code}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
