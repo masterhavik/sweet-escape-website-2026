@@ -272,7 +272,7 @@ def await_public(expected, timeout=180):
             return None if public(path) == data else (path, "content mismatch")
         except HTTPError as error:
             return path, f"HTTP {error.code}"
-        except (URLError, TimeoutError):
+        except (URLError, OSError):
             return path, "connection unavailable"
 
     with ThreadPoolExecutor(max_workers=8) as checks:
@@ -289,17 +289,55 @@ def await_public(expected, timeout=180):
             time.sleep(5)
 
 
-def verify_public(files, slugs, assets, images):
-    index = files[INDEX].read_bytes()
+def versioned(path, data):
+    digest = hashlib.sha256(data).hexdigest()[:24]
+    return path.with_name(f"{path.stem}-{digest}{path.suffix}")
+
+
+def stage_publication(files, assets, images, previous, staged):
+    staged.mkdir(mode=0o700)
+    index = files[INDEX].read_text()
+    replacements = {}
+
+    # Leave the old bytes available to the active homepage and any cached clients.
+    for image in sorted(images):
+        old = previous / image
+        data = files[image].read_bytes()
+        if old.is_file() and old.read_bytes() != data:
+            immutable = versioned(image, data)
+            replacements["/" + image.as_posix()] = "/" + immutable.as_posix()
+            files[immutable] = files.pop(image)
+
+    def replace_image(match):
+        old = match.group(1)
+        new = replacements.get(old, old)
+        return match.group(0).replace(old, new, 1)
+
+    for asset in assets:
+        original = files.pop(asset)
+        data = IMAGE.sub(replace_image, original.read_text()).encode()
+        immutable = versioned(asset, data)
+        target = staged / immutable.name
+        target.write_bytes(data)
+        files[immutable] = target
+        index = index.replace("/" + asset.as_posix(), "/" + immutable.as_posix())
+    (staged / INDEX).write_text(index)
+    files[INDEX] = staged / INDEX
+
+    if replacements:
+        print(f"Staged {len(replacements)} changed photograph(s) under immutable URLs.", flush=True)
+    public_assets = [relative(path[1:]) for path in INDEX_ASSET.findall(index)]
+    public_images = {relative(replacements.get("/" + image.as_posix(), "/" + image.as_posix())[1:])
+                     for image in images}
+    return set(public_assets) | public_images
+
+
+def verify_public_routes(index, slugs, count):
     routes = ["/", "/index.html", "/rentals", "/book-now", "/services", "/about", "/contact"]
     routes.extend(f"/rentals/{slug}" for slug in slugs)
     await_public({"/": index, "/index.html": index})
-    paths = {"/" + quote(path.as_posix()): files[path].read_bytes()
-             for path in sorted(set(assets) | images)}
-    paths.update({route: index for route in routes if route not in {"/", "/index.html"}})
-    await_public(paths)
-    print(f"Live HTTPS verified: {len(routes)} routes and {len(set(assets) | images)} assets.",
-          flush=True)
+    await_public({route: index for route in routes if route not in {"/", "/index.html"}})
+    print(f"Live HTTPS verified: {len(routes)} routes and {count} assets.", flush=True)
 
 
 def publish(dist, work):
@@ -308,19 +346,33 @@ def publish(dist, work):
     with connect() as ftp:
         snapshot(ftp, work / "before")
     previous = work / "before"
+    published_paths = stage_publication(files, assets, images, previous, work / "release")
+    index = files[INDEX].read_bytes()
     changed = []
     try:
         with connect() as ftp:
             if verify_root(ftp) != (previous / INDEX).read_bytes():
                 raise ValueError("Production changed between snapshot and upload")
-            for name in sorted(files, key=lambda path: (path == INDEX, path)):
+            for name in sorted(files.keys() - {INDEX}):
                 data = files[name].read_bytes()
                 old = previous / name
                 if old.is_file() and old.read_bytes() == data:
                     continue
-                changed.append(name)
+                if old.is_file():
+                    raise ValueError(f"Existing production file needs an immutable URL: {name}")
                 put(ftp, name, data)
-        verify_public(files, slugs, assets, images)
+        await_public({"/" + quote(path.as_posix()): files[path].read_bytes()
+                      for path in sorted(published_paths)})
+        print(f"Verified {len(published_paths)} staged assets over HTTPS before switching the homepage.",
+              flush=True)
+        with connect() as ftp:
+            prior_index = (previous / INDEX).read_bytes()
+            if verify_root(ftp) != prior_index:
+                raise ValueError("Production changed while verifying staged assets")
+            if prior_index != index:
+                changed.append(INDEX)
+                put(ftp, INDEX, index)
+        verify_public_routes(index, slugs, len(published_paths))
     except Exception:
         if changed:
             print("Release failed. Restoring previously served files.", flush=True)
