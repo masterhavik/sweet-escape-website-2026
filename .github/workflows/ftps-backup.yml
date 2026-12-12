@@ -1,0 +1,63 @@
+name: Sweet Escape encrypted backup
+on:
+  push:
+    branches: [sweet-escape-ftps-preflight]
+    paths: [.github/workflows/ftps-backup.yml]
+permissions:
+  contents: read
+concurrency:
+  group: sweet-escape-porkbun
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Read full production tree
+        env:
+          PORKBUN_FTP_SERVER: ${{ secrets.PORKBUN_FTP_SERVER }}
+          PORKBUN_FTP_USERNAME: ${{ secrets.PORKBUN_FTP_USERNAME }}
+          PORKBUN_FTP_PASSWORD: ${{ secrets.PORKBUN_FTP_PASSWORD }}
+        run: python3 deployment/porkbun.py backup --work "$RUNNER_TEMP/sweet-escape-backup"
+      - name: Encrypt backup
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/backup-recipient.pem" <<'PEM'
+          -----BEGIN CERTIFICATE-----
+          MIIEQzCCAqugAwIBAgIUWQ0KkryRNbZaEAub7QxqQj5llFowDQYJKoZIhvcNAQEL
+          BQAwMTEvMC0GA1UEAwwmU3dlZXQgRXNjYXBlIG9uZS10aW1lIGJhY2t1cCB0cmFu
+          c3BvcnQwHhcNMjYxMjEyMDAxNDMwWhcNMjYxMjE5MDAxNDMwWjAxMS8wLQYDVQQD
+          DCZTd2VldCBFc2NhcGUgb25lLXRpbWUgYmFja3VwIHRyYW5zcG9ydDCCAaIwDQYJ
+          KoZIhvcNAQEBBQADggGPADCCAYoCggGBAJecJYOJFKvAgFZiOUpCXYcCTf4Sae/S
+          J94+SPbEoG7l7PNUo+X8zv10IGNnrVMPdvnPft6iNYaX1DpnUpiSECmcNYWC2PK8
+          8jhsotGxZ5c/9jY3DdmbGdfgZewmAlMx+uvibyUTNDw0RyFc8uDxXI79EbgETypT
+          XzKiWfRzs1tBI5dHBVZtSe4oWW14TIDu+/KMuktFclkBwngYGhKGPnzJl+i/iFlV
+          6ev2IrXc+E4qltV4cnp4MpL5CQEMi6f2H6h4Rtc+I3Hlcy3BW2BvZwokDuptdIF6
+          z5IAzVrvExwhM8UyggHDJyzB3CBDW87qU3yPrMSRGrZhIsVzdBKY8jakVx6FxgIz
+          l/Pbm1scjdlwEMqsTE/i1XHcOaI+j/NqpadBdEWDBTY8JTVAvabTqf0F2DHiJvst
+          KJ36q4hAugKQ/AajASg65qdKePrmWSEGzW56wH4/u8wU7PCSqVyAiJk/475xF03K
+          3sdmDmSflwXg+Ui6kvYL3c5bc8GC/DGapQIDAQABo1MwUTAdBgNVHQ4EFgQUlv7E
+          gH00lRY/HzV8NEQY9Hcv01gwHwYDVR0jBBgwFoAUlv7EgH00lRY/HzV8NEQY9Hcv
+          01gwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEAZ+i45UYkNMMU
+          q8qD+zl7T8JKcMkuuH7GjYPbeWR+P1AzBtfdc3zCtVuDAZ0FGS8AI9TAHlsf7qGd
+          syhzL5v9nuBKV25GfSuqei1TUN5TC8WxV2Rtm4ao6tN+K5ly2N2YcEz0dYMZrGml
+          KC6w92xXTSvcq+0GdRbBzvzy5vAamRGxhEoxhJ/SBiMH3De52fNagBnuvWyEgk69
+          XSbxbdd4iaT7cvc9poectkKQCS9sVwWpUfNQhB/xsa2AbKe64ZkDf/tlonPlEr+9
+          u6X3ylpewDP143SSGG67t7KIjjNaRWVjZUIrr1zwsn8K67/qiItfm3rKpn/ZUFmW
+          GnXpqZStBl4XjY5NoX9ncDc23ZgTFkJTc140IHRFOBGJw9HpzmDlcwyTn+Fyxfa0
+          oy5RPM7iI32d/hU8TIRKeMmTr2/3AhM6OMxQj/uo4LM8MouQmSKp4HwLlzGfS/FC
+          +arzLDR+GNJCnojyy4FsbfwJKchTCcMAsckkL7QZADuPFIOht6Xm
+          -----END CERTIFICATE-----
+          PEM
+          openssl cms -encrypt -binary -aes-256-gcm -outform DER -in "$RUNNER_TEMP/sweet-escape-backup/website-backup.tar.gz" -out "$RUNNER_TEMP/sweet-escape-backup.cms" "$RUNNER_TEMP/backup-recipient.pem"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sweet-escape-encrypted-predeployment-backup
+          path: ${{ runner.temp }}/sweet-escape-backup.cms
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
