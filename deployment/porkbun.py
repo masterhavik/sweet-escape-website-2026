@@ -1,5 +1,6 @@
 """Build validation, read-only snapshots, and safeguarded Sweet Escape publication."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ftplib
 import hashlib
@@ -11,6 +12,8 @@ import re
 import ssl
 import sys
 import tarfile
+import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 import uuid
@@ -259,17 +262,44 @@ def verify_reviewed_backup():
         raise ValueError("Missing verified production file count")
 
 
+def await_public(expected, timeout=180):
+    deadline = time.monotonic() + timeout
+    pending = dict(expected)
+
+    def check(item):
+        path, data = item
+        try:
+            return None if public(path) == data else (path, "content mismatch")
+        except HTTPError as error:
+            return path, f"HTTP {error.code}"
+        except (URLError, TimeoutError):
+            return path, "connection unavailable"
+
+    with ThreadPoolExecutor(max_workers=8) as checks:
+        while pending:
+            failures = dict(result for result in checks.map(check, pending.items()) if result)
+            if not failures:
+                return
+            if time.monotonic() >= deadline:
+                path = next(iter(failures))
+                raise ValueError(f"HTTPS verification failed for {path}: {failures[path]}")
+            if len(failures) == len(expected):
+                print(f"Waiting for Porkbun HTTPS publication: {next(iter(failures))}.", flush=True)
+            pending = {path: pending[path] for path in failures}
+            time.sleep(5)
+
+
 def verify_public(files, slugs, assets, images):
     index = files[INDEX].read_bytes()
     routes = ["/", "/index.html", "/rentals", "/book-now", "/services", "/about", "/contact"]
     routes.extend(f"/rentals/{slug}" for slug in slugs)
-    for route in routes:
-        if public(route) != index:
-            raise ValueError(f"Public HTML or direct navigation mismatch: {route}")
-    for path in sorted(set(assets) | images):
-        if public("/" + quote(path.as_posix())) != files[path].read_bytes():
-            raise ValueError(f"Public asset mismatch: {path}")
-    print(f"Live HTTPS verified: {len(routes)} routes and {len(set(assets) | images)} assets.")
+    await_public({"/": index, "/index.html": index})
+    paths = {"/" + quote(path.as_posix()): files[path].read_bytes()
+             for path in sorted(set(assets) | images)}
+    paths.update({route: index for route in routes if route not in {"/", "/index.html"}})
+    await_public(paths)
+    print(f"Live HTTPS verified: {len(routes)} routes and {len(set(assets) | images)} assets.",
+          flush=True)
 
 
 def publish(dist, work):
@@ -300,10 +330,10 @@ def publish(dist, work):
                         old = previous / name
                         if old.is_file():
                             put(ftp, name, old.read_bytes())
-                    if verify_root(ftp) != (previous / INDEX).read_bytes():
-                        raise ValueError("FTPS and HTTPS differ from the saved index after rollback")
-                if public("/") != (previous / INDEX).read_bytes():
-                    raise ValueError("Public index differs after rollback")
+                    if pull(ftp, INDEX) != (previous / INDEX).read_bytes():
+                        raise ValueError("FTPS differs from the saved index after rollback")
+                index = (previous / INDEX).read_bytes()
+                await_public({"/": index, "/index.html": index})
                 print("Previous homepage restored. New unreferenced files were retained.", flush=True)
             except Exception:
                 raise ValueError("Automatic rollback could not be verified. Restore the saved backup.") from None
